@@ -1,4 +1,4 @@
-import { app, action, constants, core } from "photoshop";
+import { app, action, core } from "photoshop";
 import { storage } from "uxp";
 
 const DEBUG_BUILD = "read-guides-export-format-quality-v11";
@@ -27,10 +27,6 @@ function warn(message, detail) {
     } else {
         logger(`[Tailoring] ${message}`, detail);
     }
-}
-
-function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 function getNumber(value) {
@@ -180,7 +176,7 @@ function buildSlices(document, guideResult) {
     const yPositions = uniqueSortedPositions(guideResult.horizontalGuides, 0, height);
     const slices = buildSlicesFromPositions(xPositions, yPositions);
 
-    log("slices built", { xPositions, yPositions, slices });
+    log("slices built", { count: slices.length });
     return slices;
 }
 
@@ -265,7 +261,7 @@ function buildCustomSlices(document, options) {
     const yPositions = buildCustomPositions(height, options.verticalSize, options.verticalUnit, "垂直划分");
     const slices = buildSlicesFromPositions(xPositions, yPositions);
 
-    log("custom slices built", { xPositions, yPositions, slices });
+    log("custom slices built", { count: slices.length });
     return slices;
 }
 
@@ -289,7 +285,7 @@ async function batchPlayGet(descriptor) {
     const result = results && results[0];
 
     if (result && result._obj === "error") {
-        throw new Error(`batchPlay result ${result.result}`);
+        throw Object.assign(new Error(result.message || `batchPlay result ${result.result}`), { number: result.result });
     }
 
     return result;
@@ -323,6 +319,7 @@ async function readDocumentDescriptorGuides(document) {
                 return guides;
             }
         } catch (error) {
+            if (error?.number === -128) throw error;
             warn("read document descriptor failed", {
                 descriptor,
                 message: error && error.message,
@@ -355,8 +352,16 @@ async function readGuidesByIndex(document) {
                     guideCount = Number.isInteger(result && result.count) ? result.count : 1;
                     log("guide count discovered", { guideCount });
                 }
-                guides.push(normalizeGuide(result, "guide index", index));
+                const guide = normalizeGuide(result, "guide index", index);
+                if (!guide.direction || !Number.isFinite(guide.position)) {
+                    throw new Error(`第 ${index} 条参考线的方向或位置无效`);
+                }
+                guides.push(guide);
             } catch (error) {
+                if (error?.number === -128) throw error;
+                if (guides.length > 0) {
+                    throw new Error(`参考线读取不完整（${guides.length}/${guideCount}），已停止导出。\n${error.message}`);
+                }
                 log("stop reading guide by index", {
                     index,
                     count: guides.length,
@@ -372,7 +377,7 @@ async function readGuidesByIndex(document) {
         }
     }
 
-    return guides.filter(guide => guide.direction && Number.isFinite(guide.position));
+    return guides;
 }
 
 function readDomGuides(document) {
@@ -403,11 +408,14 @@ function readDomGuidesByLength(document) {
 
 async function readGuidesWithoutModal(document) {
     const methods = [
-        readGuidesByIndex,
         readDocumentDescriptorGuides,
         readDomGuidesByLength,
         readDomGuides,
     ];
+
+    // 首个索引不可用时仍可尝试其他接口，已读到部分参考线后出错则停止。
+    const indexed = await readGuidesByIndex(document);
+    if (indexed.length) return indexed;
 
     for (const method of methods) {
         try {
@@ -416,6 +424,7 @@ async function readGuidesWithoutModal(document) {
                 return guides;
             }
         } catch (error) {
+            if (error?.number === -128) throw error;
             warn(`${method.name} failed`, {
                 message: error && error.message,
                 stack: error && error.stack,
@@ -571,72 +580,40 @@ function formatExportName(index, format, context) {
    return `${safeBaseName}.${format}`;
 }
 
-function getCloseWithoutSavingOption() {
-    return constants && constants.SaveOptions && constants.SaveOptions.DONOTSAVECHANGES;
-}
-
-async function closeWithoutSaving(document) {
-    if (!document || typeof document.close !== "function") {
-        return;
-    }
-
-    if (typeof document.closeWithoutSaving === "function") {
-        await document.closeWithoutSaving();
-        return;
-    }
-
-    const closeOption = getCloseWithoutSavingOption();
-    if (closeOption) {
-        await document.close(closeOption);
-    } else {
-        await document.close();
+function checkCancelled(context) {
+    if (context.isCancelled) {
+        throw Object.assign(new Error("已取消导出"), { number: -128 });
     }
 }
 
-async function duplicateDocumentByBatchPlay(sourceDocument, name) {
-    const descriptor = {
-        _obj: "duplicate",
-        _target: getDocumentTarget(sourceDocument),
-        name,
-        merged: false,
-        _options: { dialogOptions: "dontDisplay" },
-    };
-
-    log("duplicate document descriptor", descriptor);
-    const result = await action.batchPlay([descriptor], {
-        synchronousExecution: true,
-        modalBehavior: "execute",
-    });
-    log("duplicate document result", result);
-
-    const duplicatedDocument = app.activeDocument;
-    if (!duplicatedDocument) {
-        throw new Error("复制文档失败：未找到新建文档");
+function assertActiveDocument(document) {
+    if (!document || !Number.isFinite(document.id) || app.activeDocument?.id !== document.id) {
+        throw new Error("活动文档已改变，已停止导出");
     }
-
-    return duplicatedDocument;
 }
 
-async function runAsModal(task, commandName) {
-    let lastError = null;
+async function withExportCopy(source, context, task) {
+    assertActiveDocument(source);
+    checkCancelled(context);
+    const copy = await source.duplicate("NG_Export", true);
+    if (!copy || !Number.isFinite(copy.id) || copy.id === source.id) {
+        throw new Error("未能创建独立的导出副本");
+    }
 
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-        try {
-            log("executeAsModal start", { commandName, attempt: attempt + 1 });
-            return await core.executeAsModal(task, { commandName });
-        } catch (error) {
-            lastError = error;
-            warn("executeAsModal failed", {
-                commandName,
-                attempt: attempt + 1,
-                message: error && error.message,
-                error,
-            });
-            await sleep(150);
+    const host = context.hostControl;
+    let autoClose = false;
+    try {
+        if (host.registerAutoCloseDocument) {
+            await host.registerAutoCloseDocument(copy.id);
+            autoClose = true;
+        }
+        await task(copy);
+    } finally {
+        // 取消后 Photoshop 可能拒绝新的 DOM 调用，优先交给宿主关闭副本。
+        if (!autoClose) {
+            await copy.closeWithoutSaving();
         }
     }
-
-    throw lastError || new Error("Photoshop modal 执行失败");
 }
 
 function buildPngSaveDescriptor(token) {
@@ -653,7 +630,6 @@ function buildPngSaveDescriptor(token) {
             _path: token,
             _kind: "local",
         },
-        documentID: app.activeDocument && app.activeDocument._id,
         copy: true,
         lowerCase: true,
         saveStage: { _enum: "saveStageType", _value: "saveBegin" },
@@ -673,7 +649,6 @@ function buildJpgSaveDescriptor(token, quality) {
             _path: token,
             _kind: "local",
         },
-        documentID: app.activeDocument && app.activeDocument._id,
         copy: true,
         lowerCase: true,
         saveStage: { _enum: "saveStageType", _value: "saveBegin" },
@@ -681,47 +656,46 @@ function buildJpgSaveDescriptor(token, quality) {
     };
 }
 
-async function saveDocument(file, format, quality) {
+async function saveSliceDocument(document, file, format, quality) {
+    assertActiveDocument(document);
+    if (format === "jpg" && typeof document.saveAs?.jpg === "function") {
+        await document.saveAs.jpg(file, { quality }, true);
+        return;
+    }
+
     const token = await storage.localFileSystem.createSessionToken(file);
     const descriptor = format === "jpg" ? buildJpgSaveDescriptor(token, quality) : buildPngSaveDescriptor(token);
-
-    log("save document descriptor", { format, quality, descriptor });
-    const result = await action.batchPlay([descriptor], {
-        synchronousExecution: true,
-        modalBehavior: "execute",
-    });
-    log("save document result", result);
-}
-
-async function saveDocumentAsJpg(document, file, quality) {
-    const saveAs = document && document.saveAs;
-    const jpgSaver = saveAs && saveAs.jpg;
-    if (typeof jpgSaver !== "function") {
-        throw new Error("当前 Photoshop DOM 不支持 JPG 保存接口");
+    descriptor.documentID = document.id;
+    const [result] = await action.batchPlay([descriptor], {});
+    // Photoshop 也可能以正常完成的 Promise 返回错误描述符。
+    if (!result || result._obj === "error" || result.result < 0) {
+        throw Object.assign(new Error(result?.message || `Photoshop 保存失败（${result?.result ?? "无结果"}）`), {
+            number: result?.result,
+        });
     }
-
-    const normalizedQuality = normalizeQuality(quality);
-    log("save document by DOM jpg", {
-        quality: normalizedQuality,
-        fileName: file && file.name,
-    });
-    await jpgSaver.call(saveAs, file, { quality: normalizedQuality }, true);
 }
 
-async function saveSliceDocument(document, file, format, quality) {
-    if (format === "jpg") {
-        try {
-            await saveDocumentAsJpg(document, file, quality);
-            return;
-        } catch (error) {
-            warn("DOM JPG save failed, fallback to batchPlay", {
-                message: error && error.message,
-                stack: error && error.stack,
-            });
+async function writeSlice(context, copy, folder, fileName, format, quality) {
+    // 先写入同目录临时文件，保存成功后才替换目标，避免中断时留下空文件。
+    const tempName = `ng-export-${Date.now()}-${Math.random().toString(36).slice(2)}.${format}`;
+    const temp = await folder.createFile(tempName, { overwrite: false });
+    try {
+        checkCancelled(context);
+        await saveSliceDocument(copy, temp, format, quality);
+        checkCancelled(context);
+        if (typeof folder.renameEntry === "function") {
+            await folder.renameEntry(temp, fileName, { overwrite: true });
+        } else {
+            await temp.moveTo(folder, { newName: fileName, overwrite: true });
         }
+    } catch (error) {
+        try {
+            await temp.delete();
+        } catch (cleanupError) {
+            warn(`无法清理临时文件 ${tempName}`, cleanupError);
+        }
+        throw error;
     }
-
-    await saveDocument(file, format, quality);
 }
 
 export async function exportSlices(options = {}) {
@@ -739,9 +713,9 @@ export async function exportSlices(options = {}) {
             ? buildSlices(sourceDocument, await readReferenceLines())
             : buildCustomSlices(sourceDocument, options);
     const nameContext = {
-       sourceName,
-       template: normalizeNameTemplate(options.exportName, sourceName),
-       total: slices.length,
+        sourceName,
+        template: normalizeNameTemplate(options.exportName, sourceName),
+        total: slices.length,
     };
 
     if (slices.length === 0) {
@@ -753,43 +727,65 @@ export async function exportSlices(options = {}) {
     log("choose export folder");
     const folder = await storage.localFileSystem.getFolder();
     if (!folder) {
-        throw new Error("已取消选择导出目录");
+        return { cancelled: true, count: 0, total: slices.length, format, files: [] };
     }
     log("export folder selected", { name: folder.name, nativePath: folder.nativePath });
 
     const files = [];
-    for (let index = 0; index < slices.length; index += 1) {
-        const fileName = formatExportName(index, format, nameContext);
-        const file = await folder.createFile(fileName, { overwrite: true });
-        files.push({ file, fileName });
+    const total = slices.length;
+    let cancelled = false;
+    let stage = "创建导出副本";
+    try {
+        await core.executeAsModal(async context => {
+            const host = context.hostControl;
+            try {
+                context.reportProgress({ value: 0, commandName: stage });
+                await withExportCopy(sourceDocument, context, async copy => {
+                    const width = copy.width;
+                    const height = copy.height;
+                    for (const [index, slice] of slices.entries()) {
+                        checkCancelled(context);
+                        const fileName = formatExportName(index, format, nameContext);
+                        stage = `裁切第 ${index + 1} 片（${fileName}）`;
+                        context.reportProgress({
+                            value: index / total,
+                            commandName: `正在导出 ${index + 1}/${total} · ${fileName}`,
+                        });
+                        assertActiveDocument(copy);
+                        const history = await host.suspendHistory({ documentID: copy.id, name: "裁切导出" });
+                        checkCancelled(context);
+                        const { left, top, right, bottom } = slice;
+                        await copy.crop({ left, top, right, bottom });
+                        checkCancelled(context);
+                        stage = `保存第 ${index + 1} 片（${fileName}）`;
+                        await writeSlice(context, copy, folder, fileName, format, quality);
+                        files.push(fileName);
+
+                        // 只回退副本的裁切。异常退出时宿主自动结束挂起的历史记录。
+                        stage = "恢复导出副本";
+                        checkCancelled(context);
+                        await host.resumeHistory(history, false);
+                        if (index + 1 < total && (copy.width !== width || copy.height !== height)) {
+                            throw new Error("裁切未回退到原始尺寸");
+                        }
+                    }
+                    context.reportProgress({ value: 1, commandName: `已导出 ${total}/${total}` });
+                });
+            } finally {
+                cancelled = context.isCancelled;
+            }
+        }, { commandName: "自定义导出" });
+    } catch (error) {
+        if (!cancelled && error?.number !== -128 && error?.code !== -128) {
+            throw new Error(`${stage}失败，已停止导出。已保留 ${files.length}/${total} 个文件。\n${error?.message || error}`);
+        }
+        cancelled = true;
     }
 
-    await runAsModal(async () => {
-        for (let index = 0; index < slices.length; index += 1) {
-            const slice = slices[index];
-            const { file, fileName } = files[index];
-            log("export slice start", { index: index + 1, total: slices.length, fileName, slice });
-
-            const sliceDocument = await duplicateDocumentByBatchPlay(sourceDocument, `tailoring_${index + 1}`);
-            try {
-                const cropBounds = {
-                    left: slice.left,
-                    top: slice.top,
-                    right: slice.right,
-                    bottom: slice.bottom,
-                };
-                log("crop slice bounds", cropBounds);
-                await sliceDocument.crop(cropBounds);
-                await saveSliceDocument(sliceDocument, file, format, quality);
-                log("export slice done", { index: index + 1, fileName });
-            } finally {
-                await closeWithoutSaving(sliceDocument);
-            }
-        }
-    }, "正在导出...");
-
     const result = {
-        count: slices.length,
+        count: files.length,
+        total,
+        cancelled,
         format,
         mode,
         quality: format === "jpg" ? quality : undefined,
@@ -804,9 +800,9 @@ export async function exportSlices(options = {}) {
                 : undefined,
         folderName: folder.name,
         folderPath: folder.nativePath,
-        files: files.map(item => item.fileName),
+        files,
     };
 
-    log("export result", result);
+    log("export result", { count: files.length, total, cancelled });
     return result;
 }

@@ -57,7 +57,9 @@ async function runTailoringExport(options) {
     try {
         logTailoring("export starts after dialog closed", options);
         const result = await exportSlices(options);
-        const message = `导出完成：共 ${result.count} 个 ${result.format.toUpperCase()}`;
+        const message = result.cancelled
+            ? `已取消导出，已保留 ${result.count}/${result.total} 个文件。`
+            : `导出完成：共 ${result.count} 个 ${result.format.toUpperCase()}`;
         logTailoring(message, result);
         showTailoringMessage(message);
     } catch (error) {
