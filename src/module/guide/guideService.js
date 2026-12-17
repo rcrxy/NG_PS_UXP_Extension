@@ -106,7 +106,7 @@ export async function createGuides(guides, updateStatus) {
         throw new Error("请先打开一个 Photoshop 文档");
     }
 
-    const activeDocumentId = app.activeDocument._id;
+    const activeDocumentId = app.activeDocument.id;
     const guideDescriptors = guides.map(guide => buildGuideDescriptor(guide, activeDocumentId));
     const historyTarget = [{ _ref: "document", _id: activeDocumentId }];
 

@@ -266,8 +266,8 @@ function buildCustomSlices(document, options) {
 }
 
 function getDocumentTarget(document) {
-    if (document && Number.isFinite(document._id)) {
-        return [{ _ref: "document", _id: document._id }];
+    if (document && Number.isFinite(document.id)) {
+        return [{ _ref: "document", _id: document.id }];
     }
 
     return [{ _ref: "document", _enum: "ordinal", _value: "targetEnum" }];
@@ -280,7 +280,6 @@ function getDocumentTargetWithApplication(document) {
 async function batchPlayGet(descriptor) {
     const results = await action.batchPlay([descriptor], {
         synchronousExecution: true,
-        modalBehavior: "fail",
     });
     const result = results && results[0];
 
@@ -443,7 +442,7 @@ export async function readReferenceLines() {
     const document = app.activeDocument;
     log("read reference lines start", {
         build: DEBUG_BUILD,
-        documentId: document._id,
+        documentId: document.id,
         documentName: document.title || document.name,
         width: document.width,
         height: document.height,
@@ -592,6 +591,22 @@ function assertActiveDocument(document) {
     }
 }
 
+async function enterExportModal(task) {
+    // 目录选择器关闭时宿主可能仍处于模态状态。只重试尚未进入回调的冲突。
+    let entered = false;
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await core.executeAsModal(async context => {
+                entered = true;
+                await task(context);
+            }, { commandName: "自定义导出" });
+        } catch (error) {
+            if (entered || error?.number !== 9 || attempt >= 2) throw error;
+            await new Promise(resolve => setTimeout(resolve, 200));
+        }
+    }
+}
+
 async function withExportCopy(source, context, task) {
     assertActiveDocument(source);
     checkCancelled(context);
@@ -601,6 +616,7 @@ async function withExportCopy(source, context, task) {
     }
 
     const host = context.hostControl;
+    log(`导出副本已创建，文档 ID ${copy.id}`);
     let autoClose = false;
     try {
         if (host.registerAutoCloseDocument) {
@@ -734,11 +750,17 @@ export async function exportSlices(options = {}) {
     const files = [];
     const total = slices.length;
     let cancelled = false;
-    let stage = "创建导出副本";
+    let stage = "进入 Photoshop 导出模式";
     try {
-        await core.executeAsModal(async context => {
+        await enterExportModal(async context => {
             const host = context.hostControl;
             try {
+                stage = "初始化导出进度";
+                log(`已进入导出模式，共 ${total} 片，格式 ${format}，质量 ${quality}`);
+                if (!host?.suspendHistory || !host.resumeHistory || !context.reportProgress || !sourceDocument.duplicate) {
+                    throw new Error("缺少 Photoshop API v2 接口，请重新加载更新后的 manifest.json");
+                }
+                stage = "创建导出副本";
                 context.reportProgress({ value: 0, commandName: stage });
                 await withExportCopy(sourceDocument, context, async copy => {
                     const width = copy.width;
@@ -747,6 +769,7 @@ export async function exportSlices(options = {}) {
                         checkCancelled(context);
                         const fileName = formatExportName(index, format, nameContext);
                         stage = `裁切第 ${index + 1} 片（${fileName}）`;
+                        log(stage);
                         context.reportProgress({
                             value: index / total,
                             commandName: `正在导出 ${index + 1}/${total} · ${fileName}`,
@@ -758,6 +781,7 @@ export async function exportSlices(options = {}) {
                         await copy.crop({ left, top, right, bottom });
                         checkCancelled(context);
                         stage = `保存第 ${index + 1} 片（${fileName}）`;
+                        log(stage);
                         await writeSlice(context, copy, folder, fileName, format, quality);
                         files.push(fileName);
 
@@ -774,7 +798,7 @@ export async function exportSlices(options = {}) {
             } finally {
                 cancelled = context.isCancelled;
             }
-        }, { commandName: "自定义导出" });
+        });
     } catch (error) {
         if (!cancelled && error?.number !== -128 && error?.code !== -128) {
             throw new Error(`${stage}失败，已停止导出。已保留 ${files.length}/${total} 个文件。\n${error?.message || error}`);

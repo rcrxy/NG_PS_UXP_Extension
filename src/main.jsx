@@ -1,6 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { entrypoints } from "uxp";
+import { app } from "photoshop";
 import { GuidePanel } from "./module/guide/GuidePanel.jsx";
 import { TailoringPanel } from "./module/tailoring/TailoringPanel.jsx";
 import { exportSlices } from "./module/tailoring/tailoringService.js";
@@ -47,30 +48,32 @@ function logTailoring(message, detail) {
     }
 }
 
-function showTailoringMessage(message) {
+async function showTailoringMessage(message) {
+    try {
+        await app.showAlert(message);
+        return;
+    } catch (error) {
+        logTailoring(`无法显示 Photoshop 提示：${error?.message || error}`);
+    }
     if (typeof alert === "function") {
         alert(message);
     }
 }
 
 async function runTailoringExport(options) {
+    let message;
     try {
         logTailoring("export starts after dialog closed", options);
         const result = await exportSlices(options);
-        const message = result.cancelled
+        message = result.cancelled
             ? `已取消导出，已保留 ${result.count}/${result.total} 个文件。`
             : `导出完成：共 ${result.count} 个 ${result.format.toUpperCase()}`;
         logTailoring(message, result);
-        showTailoringMessage(message);
     } catch (error) {
-        const message = (error && error.message) || "导出失败";
-        logTailoring("export failed after dialog closed", {
-            message,
-            stack: error && error.stack,
-            error,
-        });
-        showTailoringMessage(message);
+        message = error?.message || String(error || "导出失败");
+        logTailoring(`导出失败：${message}\n${error?.stack || ""}`);
     }
+    await showTailoringMessage(message);
 }
 
 async function showTailoringDialog() {
